@@ -1,0 +1,21 @@
+# Secrets — NEVER commit
+secrets/
+*.pem
+*.key
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+*.egg-info/
+
+# Pipeline output (regeneratable, noisy in diffs)
+output/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Ad-hoc probe scripts (keep locally, don't track)
+probe_*.py
