@@ -27,11 +27,9 @@ from __future__ import annotations
 import json
 import os
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from google import genai
 from google.genai import types
 from pydantic import ValidationError
 from ulid import ULID
@@ -42,6 +40,7 @@ from config.ngo_fallback import (
     NGO_FALLBACK_LAT,
     NGO_FALLBACK_LNG,
 )
+from pipeline.gemini_client import GenerationResult, generate_with_fallback
 from pipeline.geo import resolve_location
 from schema.need import (
     Assignment,
@@ -60,9 +59,7 @@ from schema.need import (
 
 PIPELINE_VERSION = "v0.1"
 PROMPT_VERSION = "extract_form_v5"
-DEFAULT_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
 REVIEW_THRESHOLD = 0.6  # If overall confidence < this, flag for human review.
-GEOCODING_PLACEHOLDER = None  # Person 2 owns geocoding; we leave it null.
 
 PROMPT_PATH = Path(__file__).parent.parent / "prompts" / f"{PROMPT_VERSION}.md"
 OUTPUT_DIR = Path(__file__).parent.parent / "output"
@@ -86,18 +83,17 @@ def load_prompt() -> str:
     return base_prompt + runtime_context
 
 
-def call_gemini(image_bytes: bytes, mime: str, prompt: str, model: str) -> tuple[dict, int]:
-    """Call Gemini with the image + prompt. Return parsed JSON and duration_ms.
+def call_gemini(image_bytes: bytes, mime: str, prompt: str) -> tuple[dict, GenerationResult]:
+    """Call Gemini with image + prompt, return (parsed JSON, generation result).
 
     Uses structured-output mode (response_schema) to guarantee well-formed JSON
     matching our NeedExtraction model. No string parsing, no markdown stripping.
+
+    Model selection and retry logic live in pipeline.gemini_client. By default
+    Flash is the primary; on retry exhaustion we fall back to Flash-Lite.
+    The returned GenerationResult tells the caller which model actually ran
+    and whether fallback fired (so wrap_extraction can flag it for review).
     """
-    api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        sys.exit("Set GOOGLE_API_KEY or GEMINI_API_KEY in your environment.")
-
-    client = genai.Client(api_key=api_key)
-
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         response_schema=NeedExtraction,
@@ -106,26 +102,22 @@ def call_gemini(image_bytes: bytes, mime: str, prompt: str, model: str) -> tuple
         # if we see field-by-field flakiness across re-runs.
     )
 
-    started = time.perf_counter()
-    response = client.models.generate_content(
-        model=model,
+    result = generate_with_fallback(
         contents=[
             types.Part.from_bytes(data=image_bytes, mime_type=mime),
             prompt,
         ],
         config=config,
     )
-    duration_ms = int((time.perf_counter() - started) * 1000)
 
     # response.text is guaranteed valid JSON when response_schema is set.
-    return json.loads(response.text), duration_ms
+    return json.loads(result.response.text), result
 
 
 def wrap_extraction(
     extraction: NeedExtraction,
     image_path: Path,
-    duration_ms: int,
-    model: str,
+    gen_result: GenerationResult,
 ) -> Need:
     """Wrap Gemini's extraction into a full Need record.
 
@@ -136,6 +128,13 @@ def wrap_extraction(
         overall = min(extraction, classification, geocoding-or-1.0)
         Conservative: a single weak signal flags the whole record.
         If geocoding produced a confidence, include it. Otherwise exclude.
+
+    Model fallback:
+        If gen_result.used_fallback_model is true, the primary model 503'd
+        out and the (lower-quality) fallback produced this output. We've
+        seen Flash-Lite hallucinate proper nouns on Indic-script forms, so
+        any fallback-produced record is force-flagged for human review
+        regardless of self-reported confidence.
     """
     now = datetime.now(timezone.utc)
 
@@ -187,6 +186,15 @@ def wrap_extraction(
     if "[?]" in extraction.content.raw_text:
         needs_review = True
         review_reasons.append("illegible_chars_in_transcription")
+    if gen_result.used_fallback_model:
+        # Primary model failed; fallback (Flash-Lite) produced this. Force
+        # human review — Flash-Lite has demonstrably hallucinated proper
+        # nouns on Indic-script content. Self-reported confidence from
+        # Flash-Lite is unreliable across the model gap.
+        needs_review = True
+        review_reasons.append(
+            f"used_fallback_model:{gen_result.model_used}"
+        )
 
     return Need(
         id=f"need_{ULID()}",
@@ -217,9 +225,9 @@ def wrap_extraction(
         ),
         provenance=Provenance(
             pipeline_version=PIPELINE_VERSION,
-            gemini_model=model,
+            gemini_model=gen_result.model_used,
             prompt_version=PROMPT_VERSION,
-            processing_duration_ms=duration_ms,
+            processing_duration_ms=gen_result.duration_ms,
         ),
         assignment=Assignment(),
     )
@@ -237,8 +245,12 @@ def write_output(need: Need) -> Path:
     return out_path
 
 
-def extract_form(image_path: Path, model: str = DEFAULT_MODEL) -> Need:
-    """End-to-end: image path → validated Need."""
+def extract_form(image_path: Path) -> Need:
+    """End-to-end: image path → validated Need.
+
+    Model selection (primary + fallback) is configured via environment
+    variables; see pipeline.gemini_client for details.
+    """
     if not image_path.exists():
         sys.exit(f"Image not found: {image_path}")
 
@@ -255,9 +267,11 @@ def extract_form(image_path: Path, model: str = DEFAULT_MODEL) -> Need:
     image_bytes = image_path.read_bytes()
     prompt = load_prompt()
 
-    print(f"[{model}] extracting {image_path.name} ({len(image_bytes)} bytes)...")
-    raw, duration_ms = call_gemini(image_bytes, mime, prompt, model)
-    print(f"  Gemini returned in {duration_ms}ms")
+    print(f"extracting {image_path.name} ({len(image_bytes)} bytes)...")
+    raw, gen_result = call_gemini(image_bytes, mime, prompt)
+    print(f"  Gemini returned in {gen_result.duration_ms}ms "
+          f"(model: {gen_result.model_used}"
+          f"{', via fallback' if gen_result.used_fallback_model else ''})")
 
     try:
         extraction = NeedExtraction.model_validate(raw)
@@ -269,7 +283,7 @@ def extract_form(image_path: Path, model: str = DEFAULT_MODEL) -> Need:
         print(json.dumps(raw, indent=2, ensure_ascii=False), file=sys.stderr)
         raise
 
-    need = wrap_extraction(extraction, image_path, duration_ms, model)
+    need = wrap_extraction(extraction, image_path, gen_result)
     out_path = write_output(need)
 
     print(f"  wrote {out_path}")
