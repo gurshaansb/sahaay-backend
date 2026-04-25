@@ -1,5 +1,5 @@
 """
-Need schema — v1 (post NGO-interview, pre-kickoff).
+Need schema — v1.1 (post NGO-interview, pre-kickoff).
 
 This is the single source of truth for what Person 1's pipeline produces
 and what Person 2's POST /api/needs endpoint consumes. When the team locks
@@ -11,6 +11,12 @@ Pydantic gives us:
   - IDE autocomplete downstream
 
 Changelog:
+  v1.1 (from Kanika's broader NGO research, 2026-04):
+    - Need: added `awaiting` enum (donor | volunteer | government_facility |
+      verification | external_partner | None). Coordinator-set field for
+      surfacing upstream bottlenecks (e.g. government rehab facility delays
+      that aren't the NGO's fault). Pipeline never populates this; the
+      dashboard does, post-intake.
   v1 (from NGO interview 2026-04):
     - CategoryPrimary: renamed `health` → `medical`; added `rehabilitation`
       (drug/alcohol), `disability_aid` (wheelchairs etc.), `food_ration`
@@ -235,6 +241,26 @@ class Need(BaseModel):
     # (after fieldwork/phone-check) or `disputed` (concerns raised about
     # authenticity) via the coordinator dashboard.
     verification_status: Literal["unverified", "verified", "disputed"] = "unverified"
+    # Bottleneck signal. Populated by the coordinator dashboard when a Need
+    # is delayed waiting on something the NGO doesn't control — most commonly
+    # government rehabilitation facilities (Kanika's research surfaced these
+    # as a major source of multi-week delays for drug-addiction cases).
+    #
+    # Distinct from `status` because the case is still active and the NGO
+    # has done their part — the delay is upstream. Lets the dashboard show
+    # "delayed, not stalled, not NGO's fault" and lets donors see honest
+    # reasons for slow resolution.
+    #
+    # `None` means no external blocker. Pipeline never sets this — it's a
+    # post-intake field set by the coordinator after attempting to action
+    # the case.
+    awaiting: Optional[Literal[
+        "donor",
+        "volunteer",
+        "government_facility",
+        "verification",
+        "external_partner",
+    ]] = None
     source: Source
     location: Location
     category: Category

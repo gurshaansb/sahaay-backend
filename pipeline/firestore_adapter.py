@@ -186,6 +186,12 @@ def need_to_firestore_dict(
         # Pipeline always writes `unverified`. Human review (via coordinator
         # dashboard) moves it to `verified` or `disputed`.
         "verificationStatus": need.verification_status,
+        # Bottleneck signal. Set by the coordinator dashboard when a Need is
+        # delayed waiting on something the NGO doesn't control (most commonly
+        # `government_facility` for drug-rehab cases). Pipeline never populates
+        # this. None = no external blocker. The matcher can ignore this; it's
+        # primarily for the coordinator dashboard and donor-facing transparency.
+        "awaiting": need.awaiting,
 
         # Location — leave lat/lng as null when we have no coordinates.
         # Person 2's backend detects null and geocodes from address_text.
