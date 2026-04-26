@@ -139,13 +139,17 @@ def wrap_extraction(
     location = extraction.location.model_copy()
     geocoding_confidence: float | None = None
     if geo_result is not None:
-        location.lat, location.lng, _, geocoding_confidence = geo_result
+        location.lat = geo_result.lat
+        location.lng = geo_result.lng
+        location.district = geo_result.district
+        geocoding_confidence = geo_result.confidence
         location.geocoding_confidence = geocoding_confidence
     else:
         location.lat = NGO_FALLBACK_LAT
         location.lng = NGO_FALLBACK_LNG
         geocoding_confidence = NGO_FALLBACK_CONFIDENCE
         location.geocoding_confidence = geocoding_confidence
+        # district stays None on fallback.
 
     # --- Confidence calc ---
     conf_inputs = [

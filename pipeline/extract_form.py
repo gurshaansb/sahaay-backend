@@ -146,7 +146,11 @@ def wrap_extraction(
     geocoding_confidence: float | None = None
     geo_source: str | None = None
     if geo_result is not None:
-        location.lat, location.lng, geo_source, geocoding_confidence = geo_result
+        location.lat = geo_result.lat
+        location.lng = geo_result.lng
+        location.district = geo_result.district
+        geo_source = geo_result.source
+        geocoding_confidence = geo_result.confidence
         location.geocoding_confidence = geocoding_confidence
     else:
         # Coarse fallback: use NGO coordinates so the matcher always has
@@ -156,6 +160,7 @@ def wrap_extraction(
         geo_source = NGO_FALLBACK_LABEL
         geocoding_confidence = NGO_FALLBACK_CONFIDENCE
         location.geocoding_confidence = geocoding_confidence
+        # district stays None on fallback — we don't fake it from NGO coords.
 
     # --- Confidence calc ---
     conf_inputs = [

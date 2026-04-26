@@ -28,7 +28,7 @@ import urllib.parse
 import urllib.request
 import json as json_module
 from pathlib import Path
-from typing import Optional
+from typing import NamedTuple, Optional
 
 try:
     from PIL import Image
@@ -39,15 +39,33 @@ except ImportError:
 
 
 NOMINATIM_URL = "https://nominatim.openstreetmap.org/search"
+NOMINATIM_REVERSE_URL = "https://nominatim.openstreetmap.org/reverse"
 # REQUIRED by Nominatim's usage policy. If this User-Agent goes generic
 # ("Python-urllib/..."), they will rate-limit or ban. Keep it descriptive.
 USER_AGENT = "NeedsIntelligenceLayer/0.1 (hackathon project; contact: team@example)"
 NOMINATIM_TIMEOUT_SEC = 5
 NOMINATIM_MIN_INTERVAL_SEC = 1.1  # Nominatim policy is 1/sec. Buffer for clock drift.
 
+# Cache for reverse-geocode results. Keyed by rounded coords so GPS jitter
+# (~10m noise from phone GPS) still hits the same cache entry. ~4 decimals
+# = ~11m at the equator, which matches EXIF accuracy.
+GEOCODE_CACHE_PATH = Path("output/geocode_cache.json")
+CACHE_COORD_PRECISION = 4
+
 # Module-level state to track the last call time for rate limiting.
 # Naive but sufficient for a single-process pipeline.
 _last_nominatim_call = 0.0
+
+
+class GeoResult(NamedTuple):
+    """Resolved location. district is populated post-coords via reverse-geocoding;
+    None if reverse-geocoding failed or wasn't attempted.
+    """
+    lat: float
+    lng: float
+    source: str  # "exif" | "nominatim"
+    confidence: float
+    district: Optional[str] = None
 
 
 # ---------- EXIF ----------
@@ -64,10 +82,11 @@ def _dms_to_decimal(dms, ref: str) -> float:
     return decimal
 
 
-def extract_exif_gps(image_path: Path) -> Optional[tuple[float, float, str, float]]:
+def extract_exif_gps(image_path: Path) -> Optional[GeoResult]:
     """Try to read GPS coordinates from photo EXIF metadata.
 
-    Returns (lat, lng, "exif", confidence) if present, else None.
+    Returns GeoResult(source="exif") if present, else None. district is
+    left None here — caller is responsible for reverse-geocoding.
 
     Confidence is high (0.95) when EXIF has coords — the phone's GPS is
     accurate to ~10m. Not 1.0 because photos can be taken hours after the
@@ -112,7 +131,7 @@ def extract_exif_gps(image_path: Path) -> Optional[tuple[float, float, str, floa
         if abs(lat) < 0.0001 and abs(lng) < 0.0001:
             return None
 
-        return (lat, lng, "exif", 0.95)
+        return GeoResult(lat=lat, lng=lng, source="exif", confidence=0.95)
 
     except Exception as e:  # noqa: BLE001 — EXIF parsing can fail many ways
         print(f"  EXIF read failed: {type(e).__name__}: {e}")
@@ -133,8 +152,8 @@ def _wait_for_rate_limit() -> None:
 def geocode_address(
     address_text: str,
     country_code: str = "in",
-) -> Optional[tuple[float, float, str, float]]:
-    """Geocode address_text via Nominatim. Returns (lat, lng, "nominatim", confidence).
+) -> Optional[GeoResult]:
+    """Geocode address_text via Nominatim. Returns GeoResult(source="nominatim").
 
     country_code biases results (e.g., "in" for India). Nominatim's place
     disambiguation is imperfect — "Model Town" exists in many Indian cities —
@@ -189,7 +208,91 @@ def geocode_address(
     else:
         confidence = 0.45
 
-    return (lat, lng, "nominatim", confidence)
+    return GeoResult(lat=lat, lng=lng, source="nominatim", confidence=confidence)
+
+
+# ---------- Reverse geocoding (district lookup) ----------
+
+def _cache_key(lat: float, lng: float) -> str:
+    """Round coords to CACHE_COORD_PRECISION decimals for cache lookup.
+    Avoids treating GPS jitter as a cache miss.
+    """
+    return f"{lat:.{CACHE_COORD_PRECISION}f},{lng:.{CACHE_COORD_PRECISION}f}"
+
+
+def _load_cache() -> dict:
+    if not GEOCODE_CACHE_PATH.exists():
+        return {}
+    try:
+        with GEOCODE_CACHE_PATH.open() as f:
+            return json_module.load(f)
+    except (json_module.JSONDecodeError, OSError) as e:
+        print(f"  Cache read failed ({type(e).__name__}); starting empty.")
+        return {}
+
+
+def _save_cache(cache: dict) -> None:
+    try:
+        GEOCODE_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with GEOCODE_CACHE_PATH.open("w") as f:
+            json_module.dump(cache, f, indent=2, ensure_ascii=False)
+    except OSError as e:
+        # Cache failure is non-fatal — just lose the speedup.
+        print(f"  Cache write failed: {type(e).__name__}: {e}")
+
+
+def reverse_geocode_district(lat: float, lng: float) -> Optional[str]:
+    """Look up the administrative district for (lat, lng) via Nominatim reverse.
+
+    Returns district name (e.g. "Ludhiana") or None on failure. Cache-backed:
+    repeated calls with the same coords (rounded) hit the local cache file.
+
+    Nominatim's address response uses several fields that all mean roughly
+    "district" depending on the country. We check in order:
+      - state_district  (most reliable for India: "Ludhiana District")
+      - county          (sometimes used in India)
+      - city_district   (urban subdivisions)
+      - city            (last resort — too coarse for rural, but better than None)
+    """
+    cache = _load_cache()
+    key = _cache_key(lat, lng)
+    if key in cache:
+        cached = cache[key]
+        # Cached None is a real signal: we tried this coord, it failed.
+        # Don't retry within the same dev session.
+        return cached if cached else None
+
+    _wait_for_rate_limit()
+
+    params = {
+        "lat": f"{lat}",
+        "lon": f"{lng}",
+        "format": "json",
+        "zoom": "10",  # ~district level
+        "addressdetails": "1",
+    }
+    url = f"{NOMINATIM_REVERSE_URL}?{urllib.parse.urlencode(params)}"
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+
+    district: Optional[str] = None
+    try:
+        with urllib.request.urlopen(req, timeout=NOMINATIM_TIMEOUT_SEC) as resp:
+            data = json_module.loads(resp.read().decode("utf-8"))
+        addr = data.get("address", {}) if isinstance(data, dict) else {}
+        for field in ("state_district", "county", "city_district", "city"):
+            val = addr.get(field)
+            if val:
+                # Strip trailing " District" / " district" — Nominatim is
+                # inconsistent. We want bare names ("Ludhiana") for joining.
+                district = val.removesuffix(" District").removesuffix(" district").strip()
+                break
+    except Exception as e:  # noqa: BLE001
+        print(f"  Reverse-geocoding failed: {type(e).__name__}: {e}")
+
+    # Cache both hits and misses (None) to avoid retrying dead coords.
+    cache[key] = district
+    _save_cache(cache)
+    return district
 
 
 # ---------- Combined resolver ----------
@@ -197,23 +300,33 @@ def geocode_address(
 def resolve_location(
     image_path: Path,
     address_text: Optional[str],
-) -> Optional[tuple[float, float, str, float]]:
-    """Try EXIF first, fall back to geocoding. Return None if both fail."""
-    exif = extract_exif_gps(image_path)
-    if exif is not None:
-        lat, lng, _, conf = exif
-        print(f"  GPS from EXIF: ({lat:.4f}, {lng:.4f}) conf={conf}")
-        return exif
+) -> Optional[GeoResult]:
+    """Try EXIF first, fall back to geocoding. Then reverse-geocode for district.
 
-    if address_text:
-        geocoded = geocode_address(address_text)
-        if geocoded is not None:
-            lat, lng, _, conf = geocoded
-            print(f"  GPS from geocoding: ({lat:.4f}, {lng:.4f}) conf={conf}")
-            return geocoded
+    Returns None if both EXIF and forward-geocoding fail. If coords are
+    obtained but reverse-geocoding fails, returns the GeoResult with
+    district=None — callers should treat None district as "unknown" and
+    NOT fall back to ward_or_area (which is a different concept).
+    """
+    base: Optional[GeoResult] = extract_exif_gps(image_path)
+    if base is not None:
+        print(f"  GPS from EXIF: ({base.lat:.4f}, {base.lng:.4f}) conf={base.confidence}")
+    elif address_text:
+        base = geocode_address(address_text)
+        if base is not None:
+            print(f"  GPS from geocoding: ({base.lat:.4f}, {base.lng:.4f}) conf={base.confidence}")
 
-    print("  GPS: no EXIF, geocoding failed or skipped")
-    return None
+    if base is None:
+        print("  GPS: no EXIF, geocoding failed or skipped")
+        return None
+
+    district = reverse_geocode_district(base.lat, base.lng)
+    if district:
+        print(f"  District: {district}")
+    else:
+        print("  District: unresolved")
+
+    return base._replace(district=district)
 
 
 if __name__ == "__main__":

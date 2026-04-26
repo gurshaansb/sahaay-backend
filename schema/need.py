@@ -11,6 +11,10 @@ Pydantic gives us:
   - IDE autocomplete downstream
 
 Changelog:
+  v1.2 (2026-04-26):
+    - Location: added `district` (reverse-geocoded admin region, populated
+      from lat/lng via Nominatim). Clarified `ward_or_area` docstring as
+      form-extracted only (no longer overloaded as district).
   v1.1 (from Kanika's broader NGO research, 2026-04):
     - Need: added `awaiting` enum (donor | volunteer | government_facility |
       verification | external_partner | None). Coordinator-set field for
@@ -110,7 +114,17 @@ class Location(BaseModel):
     lat: Optional[float] = None
     lng: Optional[float] = None
     address_text: Optional[str] = None
-    ward_or_area: Optional[str] = None
+    ward_or_area: Optional[str] = Field(
+        None,
+        description="Form-extracted local label (e.g. 'वार्ड 12'). Verbatim "
+                    "from the form, not normalized.",
+    )
+    district: Optional[str] = Field(
+        None,
+        description="Administrative district from reverse-geocoding lat/lng "
+                    "(e.g. 'Ludhiana'). Populated post-resolve_location, never "
+                    "from form text. None if reverse-geocoding fails or no coords.",
+    )
     geocoding_confidence: Optional[float] = Field(None, ge=0.0, le=1.0)
 
 
