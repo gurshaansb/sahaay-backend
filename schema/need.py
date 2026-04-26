@@ -11,6 +11,13 @@ Pydantic gives us:
   - IDE autocomplete downstream
 
 Changelog:
+  v1.3 (2026-04-26):
+    - NeedExtraction: added field_validator that drops skills_required values
+      not in SKILL_VOCAB. Gemini occasionally invents tags ('medical-support',
+      'transportation-aid') despite prompt instructions; matcher reads exact-
+      string overlap so out-of-vocab values are dead weight that prevent
+      matches. Silent drop. Canonical list also exported as
+      schema/skills_vocab.json for matcher + frontend.
   v1.2 (2026-04-26):
     - Location: added `district` (reverse-geocoded admin region, populated
       from lat/lng via Nominatim). Clarified `ward_or_area` docstring as
@@ -40,7 +47,7 @@ from datetime import datetime
 from enum import Enum
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 # ---------- Controlled vocabularies ----------
@@ -303,3 +310,21 @@ class NeedExtraction(BaseModel):
     time_sensitivity: TimeSensitivity
     confidence_extraction: float = Field(..., ge=0.0, le=1.0)
     language_detected: str
+
+    @field_validator("skills_required")
+    @classmethod
+    def filter_to_vocab(cls, v: list[str]) -> list[str]:
+        """Drop skills not in SKILL_VOCAB.
+
+        Gemini occasionally invents tags like 'medical-support' or
+        'transportation-aid' despite the prompt's "stay within this vocab"
+        rule. The matcher reads exact-string overlap, so any out-of-vocab
+        skill is dead weight that lowers match probability without
+        contributing signal.
+
+        Silent drop is acceptable here: the prompt did its job for valid
+        skills, and a downstream review of skills_required against
+        primary_concern_english will catch cases where filtering left the
+        list too sparse.
+        """
+        return [s for s in v if s in SKILL_VOCAB]

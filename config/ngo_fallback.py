@@ -34,3 +34,24 @@ NGO_FALLBACK_LABEL = "ngo_dev_001_placeholder_ludhiana"
 # fallback-located Need lands in the human-review queue. This is correct:
 # a coarse coordinate deserves a look before it's matched.
 NGO_FALLBACK_CONFIDENCE = 0.2
+
+# Coarse region string appended to address_text when Nominatim fails on the
+# bare address. Free-form OSM-friendly: city, state, country. Used by
+# pipeline.geo.geocode_address as a retry strategy. Change this when the
+# NGO's primary operating region changes (or generalize to per-NGO when
+# /ngos/ exists in Firestore — see TODO above).
+NGO_DEFAULT_REGION = "Ludhiana, Punjab, India"
+
+# Geographic bounding box for region-locking Nominatim queries. Format is
+# Nominatim's viewbox: (left/west, top/north, right/east, bottom/south) in
+# decimal degrees. With bounded=1 (set in pipeline.geo), Nominatim will
+# refuse to return results outside this box — preventing cross-region
+# false matches like "Model Town" resolving to Delhi.
+#
+# Box covers Ludhiana district urban + rural area, generously:
+#   - West/East: 75.55 / 76.20  (full district width)
+#   - North/South: 31.10 / 30.65  (covers villages around the city)
+#
+# When the NGO expands to a new region, either widen this box, switch to a
+# multi-box list, or read per-NGO bounds from Firestore.
+NGO_VIEWBOX = (75.55, 31.10, 76.20, 30.65)

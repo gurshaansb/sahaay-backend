@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "description": "Canonical skill vocabulary for the Needs Intelligence Layer. Used by: pipeline (post-extraction filter), matcher (volunteer-Need overlap), frontend (volunteer signup dropdown). All three sides must use these exact strings.",
+  "skills": [
+    "first_aid",
+    "teaching",
+    "driving",
+    "counseling",
+    "translation",
+    "data_entry",
+    "manual_labor",
+    "cooking",
+    "childcare",
+    "elderly_care",
+    "tech_support",
+    "fundraising",
+    "punjabi_speaker",
+    "hindi_speaker",
+    "english_speaker"
+  ]
+}

@@ -45,6 +45,11 @@ Environment:
     GEMINI_MODEL — legacy single-model override; if set, *disables fallback*
                    (used as primary, no fallback). Useful for forcing one model
                    in tests or when you want strict quality.
+    FORCE_FALLBACK — when set to "1", skips primary entirely and goes straight
+                   to the fallback model. Used to demo the fallback path
+                   without waiting for a real outage. Records produced this way
+                   still get used_fallback_model=True so review-flagging fires
+                   end-to-end. Do NOT set in production.
 """
 
 from __future__ import annotations
@@ -186,6 +191,43 @@ def generate_with_fallback(
     fallback = fallback_model or env_fallback
 
     started = time.perf_counter()
+
+    # ---- FORCE_FALLBACK demo path ----
+    # When the env var is set, skip the primary entirely. Used to demo the
+    # resilience story without engineering a real outage. Synthesizes a
+    # primary_failure_reason so downstream review-flagging behaves identically
+    # to a real fallback. Requires fallback to be configured; if not, refuse.
+    if os.environ.get("FORCE_FALLBACK") == "1":
+        if not fallback:
+            sys.exit(
+                "FORCE_FALLBACK=1 requires a fallback model to be configured. "
+                "Unset GEMINI_MODEL (legacy single-model) or set "
+                "GEMINI_FALLBACK_MODEL explicitly."
+            )
+        primary_failure = "FORCE_FALLBACK=1 (demo override; primary not attempted)"
+        print(f"[gemini_client] FORCE_FALLBACK=1 → skipping {primary}, "
+              f"calling {fallback} directly...")
+        try:
+            response = client.models.generate_content(
+                model=fallback,
+                contents=contents,
+                config=config,
+            )
+            duration_ms = int((time.perf_counter() - started) * 1000)
+            print(f"[gemini_client] fallback {fallback} succeeded "
+                  f"(total {duration_ms}ms, FORCE_FALLBACK)")
+            return GenerationResult(
+                response=response,
+                model_used=fallback,
+                used_fallback_model=True,
+                primary_model_attempted=primary,
+                duration_ms=duration_ms,
+                primary_failure_reason=primary_failure,
+            )
+        except Exception as fallback_exc:
+            print(f"[gemini_client] FORCE_FALLBACK: {fallback} failed: "
+                  f"{type(fallback_exc).__name__}: {fallback_exc}")
+            raise
 
     # ---- Primary attempt ----
     try:

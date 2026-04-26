@@ -153,30 +153,73 @@ def geocode_address(
     address_text: str,
     country_code: str = "in",
 ) -> Optional[GeoResult]:
-    """Geocode address_text via Nominatim. Returns GeoResult(source="nominatim").
+    """Geocode address_text via Nominatim, region-locked to NGO operating area.
 
-    country_code biases results (e.g., "in" for India). Nominatim's place
-    disambiguation is imperfect — "Model Town" exists in many Indian cities —
-    so country biasing is the minimum defense. For more accuracy, include
-    district/state in the address_text.
+    Strategy: every query is forced through the NGO's operating region.
+    Two mechanisms, both active:
 
-    Confidence mapping:
-        - 0.85: Nominatim's "importance" ≥ 0.5 (well-known place)
+      1. **Region appending**: if NGO_DEFAULT_REGION isn't already in
+         address_text, we append it (e.g. "Model Town" -> "Model Town,
+         Ludhiana, Punjab, India"). Forces Nominatim's text search toward
+         the right city.
+
+      2. **Viewbox bounding**: NGO_VIEWBOX defines a bounding box around
+         the operating region; Nominatim is invoked with bounded=1, which
+         hard-rejects any result outside that box. Catches cases where (1)
+         doesn't help (e.g. Gemini output already includes a region but
+         got it wrong, or Nominatim ignores the appended hint).
+
+    Both together protect against the failure mode we saw with "Model Town"
+    silently resolving to Delhi when the form was from Ludhiana. Belt and
+    suspenders, intentional.
+
+    country_code is also set as a coarsest fallback bias — relevant when
+    the NGO_VIEWBOX widens or is per-NGO; harmless otherwise.
+
+    Confidence mapping (Nominatim's "importance" score):
+        - 0.85: importance >= 0.5 (well-known place)
         - 0.65: importance between 0.3 and 0.5 (neighborhood-level)
         - 0.45: importance < 0.3 (ambiguous or obscure)
     """
     if not address_text or not address_text.strip():
         return None
 
+    # Local import to keep geo.py importable in isolation; not a real cycle.
+    from config.ngo_fallback import NGO_DEFAULT_REGION, NGO_VIEWBOX
+
+    # Region-append unless already present. Case-insensitive substring check
+    # is good enough — false-negative just means we double-append, which
+    # Nominatim handles fine.
+    query = address_text.strip()
+    if NGO_DEFAULT_REGION.lower() not in query.lower():
+        query = f"{query}, {NGO_DEFAULT_REGION}"
+
+    return _query_nominatim(query, country_code, viewbox=NGO_VIEWBOX)
+
+
+def _query_nominatim(
+    query: str,
+    country_code: str,
+    viewbox: Optional[tuple[float, float, float, float]] = None,
+) -> Optional[GeoResult]:
+    """Single Nominatim search call. Returns GeoResult or None.
+
+    viewbox: (left, top, right, bottom) in decimal degrees. If provided,
+    bounded=1 is set, which hard-rejects results outside the box.
+    """
     _wait_for_rate_limit()
 
     params = {
-        "q": address_text,
+        "q": query,
         "format": "json",
         "limit": "1",
         "countrycodes": country_code,
         "addressdetails": "1",
     }
+    if viewbox is not None:
+        # Nominatim viewbox format: "left,top,right,bottom"
+        params["viewbox"] = ",".join(f"{c}" for c in viewbox)
+        params["bounded"] = "1"
     url = f"{NOMINATIM_URL}?{urllib.parse.urlencode(params)}"
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
 

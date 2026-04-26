@@ -58,7 +58,7 @@ from schema.need import (
 # ---------- Constants ----------
 
 PIPELINE_VERSION = "v0.1"
-PROMPT_VERSION = "extract_form_v6"
+PROMPT_VERSION = "extract_form_v8"
 REVIEW_THRESHOLD = 0.6  # If overall confidence < this, flag for human review.
 
 PROMPT_PATH = Path(__file__).parent.parent / "prompts" / f"{PROMPT_VERSION}.md"
