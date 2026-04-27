@@ -38,10 +38,13 @@ input (image/audio)
 A few design decisions worth knowing:
 
 - **Single Gemini call per input.** Transcribe-and-extract in one structured-output request, not two sequential calls. Lower latency, fewer failure modes.
-- **All extraction goes through `pipeline/gemini_client.py`.** This wraps the SDK's retry mechanism (tuned to 7 attempts, 90s max delay) and adds *model fallback* — if Flash exhausts retries, it falls back to Flash-Lite. Records produced via fallback are auto-flagged for human review (Flash-Lite has demonstrated lower fidelity on Indic-script proper nouns).
+- **All extraction goes through `pipeline/gemini_client.py`.** This wraps the SDK's retry mechanism (tuned to 7 attempts, 90s max delay) and adds *model fallback* — if Flash exhausts retries, it falls back to Flash-Lite. Records produced via fallback are auto-flagged for human review (Flash-Lite has demonstrated lower fidelity on Indic-script proper nouns). A `FORCE_FALLBACK=1` env var exists to demo the fallback path without engineering an outage.
 - **`verification_status` is a gate, not a score.** Every Need starts as `unverified`. The matching engine filters these out by default. A coordinator promotes them to `verified` (or `disputed`) via the dashboard. This directly addresses the fake-beneficiary problem from the interview.
 - **Adapter pattern for backend.** The internal Pydantic schema is strict; the adapter (`pipeline/firestore_adapter.py`) translates to the backend's wire format. Schema churn on either side is contained to one file.
-- **Coarse fallback for missing GPS.** Photos without EXIF GPS, or whose `address_text` doesn't geocode, fall back to the NGO's own coordinates — the matching engine always sees real numbers, not nulls. Such records are flagged for review so a coordinator can correct them.
+- **Region-locked geocoding.** Forward queries always include the NGO's operating region (`NGO_DEFAULT_REGION`) and are bounded by a viewbox (`NGO_VIEWBOX`) that hard-rejects out-of-region results. Without this, Nominatim silently resolves "Model Town" to Delhi instead of Ludhiana.
+- **Reverse-geocode for `district`.** After coords are resolved, the pipeline reverse-geocodes via Nominatim to populate `location.district`. Results are cached locally in `output/geocode_cache.json` keyed by 4-decimal coords (~11m), so repeated dev runs don't hammer the rate limit.
+- **Coarse fallback for missing GPS.** Photos without EXIF GPS, or whose `address_text` doesn't geocode even with region context, fall back to the NGO's own coordinates — the matching engine always sees real numbers, not nulls. Such records are flagged for review so a coordinator can correct them. `district` stays null on fallback (no faking it from NGO HQ coords).
+- **Canonical skills vocabulary.** `schema/skills_vocab.json` is the shared source of truth for pipeline (post-extraction filter), matcher (volunteer-Need overlap), and frontend (signup dropdown). A Pydantic `field_validator` on `NeedExtraction.skills_required` silently drops out-of-vocab tags, so Gemini-invented strings like `medical-support` can't break matcher overlap.
 
 ## Quick start
 
@@ -80,7 +83,7 @@ python -m pipeline.firestore_write output/need_<id>.json
 
 ## Schema
 
-`schema/need.py` is the single source of truth. The high-level shape:
+`schema/need.py` is the single source of truth (currently v1.3). The high-level shape:
 
 ```python
 Need(
@@ -88,7 +91,7 @@ Need(
     verification_status,         # unverified | verified | disputed
     awaiting,                    # None | donor | volunteer | government_facility | ...
     source,                      # form_image | voice_note | situational_image | text_report
-    location,                    # lat, lng, address_text, ward_or_area, geocoding_confidence
+    location,                    # lat, lng, address_text, ward_or_area, district, geocoding_confidence
     category,                    # primary (medical / disability_aid / food_ration / ...), tags, secondary
     urgency,                     # score 1–10 + rationale
     content,                     # summary, raw_text (verbatim), extracted_fields, original_language
@@ -115,11 +118,13 @@ For situational photos most of these fields are `null`, which is correct: a phot
 ## Layout
 
 ```
-schema/need.py                 # Pydantic models. Source of truth.
-config/ngo_fallback.py         # Coarse-fallback NGO coordinates for unresolvable locations.
+schema/
+  need.py                      # Pydantic models. Source of truth.
+  skills_vocab.json            # Canonical 15-skill list shared with matcher + frontend.
+config/ngo_fallback.py         # NGO coords + region + viewbox for region-locked geocoding.
 pipeline/
-  gemini_client.py             # Shared LLM client: tuned retry + Flash→Flash-Lite fallback.
-  geo.py                       # EXIF GPS + Nominatim geocoding.
+  gemini_client.py             # Shared LLM client: tuned retry + Flash→Flash-Lite fallback + FORCE_FALLBACK demo path.
+  geo.py                       # EXIF GPS + Nominatim forward/reverse geocoding (region-locked, cached).
   extract_form.py              # Form-image → Need.
   extract_voice.py             # Voice note → Need.
   extract_situational.py       # Situational photo → Need.
@@ -129,11 +134,11 @@ pipeline/
   diff_needs.py                # Compare two Need JSONs (handy for prompt-version regressions).
   seed_dev_ngo.py              # One-off setup for the dev NGO doc.
 prompts/
-  extract_form_v*.md           # Versioned prompts. Current: v6.
-  extract_voice_v*.md          # Current: v6.
-  extract_situational_v*.md    # Current: v6.
-samples/                       # Test inputs (real Hindi/Punjabi forms, voice note, photos).
-output/                        # Generated Need JSONs. Gitignored.
+  extract_form_v*.md           # Versioned prompts. Current: v8.
+  extract_voice_v*.md          # Current: v8.
+  extract_situational_v*.md    # Current: v8.
+samples/                       # Test inputs (Hindi/Punjabi forms, voice notes, situational photos).
+output/                        # Generated Need JSONs + geocode_cache.json. Gitignored.
 secrets/                       # Service-account JSONs. Gitignored.
 ```
 
@@ -154,6 +159,7 @@ Optional:
 - `GEMINI_PRIMARY_MODEL` — default `gemini-2.5-flash`. The first model `gemini_client` tries.
 - `GEMINI_FALLBACK_MODEL` — default `gemini-2.5-flash-lite`. Used only when the primary exhausts retries on transient errors (5xx, 408, 429).
 - `GEMINI_MODEL` — *legacy* single-model override. If set, disables fallback (uses the single named model with no rescue path). Useful for testing one specific model in isolation.
+- `FORCE_FALLBACK=1` — skips primary entirely, calls fallback directly. Used to demo the fallback path without engineering a real outage. Records still get `used_fallback_model=True` so review-flagging behaves identically. Do NOT set in production.
 - `GOOGLE_APPLICATION_CREDENTIALS` — path to Firebase service account JSON. Required only for live Firestore writes.
 - `FIREBASE_LIVE=1` — explicit opt-in for live Firestore writes. Without this, `firestore_write` runs in dry-run mode.
 
@@ -185,12 +191,11 @@ Useful when iterating on prompts — you can see exactly which fields a prompt c
 A few things that are deliberate punts, not bugs:
 
 - **Flash-Lite hallucinates Indic-script proper nouns.** Cross-script wordplay or low-quality audio can trigger plausible-but-wrong outputs (e.g., transcribing a place name as a similar-sounding different place). Records produced by Flash-Lite (the fallback model) are force-flagged for human review.
-- **Nominatim geocoding favours Latin-script addresses.** Gurmukhi/Devanagari address text often returns no result. Workaround: the NGO coarse-fallback fires and the record is flagged for review. Better fix (not yet implemented): romanize address text before geocoding.
-- **`location.district` may contain ward-level text** when the form's `ward_or_area` is the only locality signal. Reverse-geocoding from coords would resolve this; not yet implemented.
-- **Skills vocabulary discipline is imperfect.** The prompt asks the model to stay within `SKILL_VOCAB`, but it occasionally invents tags (`medicine_procurement`, `social_work`). Downstream matchers should fuzzy-match or normalize.
+- **Nominatim coverage is patchy for rural India.** Village-level addresses (e.g. "Pind Chak Number 17") often return no result even with region context, since OSM doesn't index ad-hoc village identifiers. Workaround: NGO coarse-fallback fires and the record is flagged for review.
 - **Urgency scoring is fuzzy.** The model occasionally scores routine-logistics cases at 7–8. Calibration needs more sample data.
+- **Multi-digit Indic numerals occasionally misread.** Multi-digit Devanagari/Gurmukhi numerals (e.g. ੧੨, २१) sometimes get transcribed wrong; single digits are reliable.
 - **No automated NGO verification.** NGOs submit registration IDs (12A/80G, Darpan, Society) at signup; a human approves them. Cross-checking against government registries is roadmap, not MVP.
 
 ## Status
 
-MVP-complete on the ingestion side as of April 25, 2026. All three input pipelines shipped, end-to-end tested on real Hindi and Punjabi handwritten forms, a voice note, and a situational photo. Phase 1 deliverable due April 28.
+MVP-complete on the ingestion side as of April 26, 2026. End-to-end validated through the pipeline → Firestore → matcher chain (test Need produced ranked volunteer matches via skill overlap + geographic proximity). All three input pipelines run on real Hindi/Punjabi handwritten forms, voice notes (Hindi/Punjabi/code-switched), and situational photos. Phase 1 deliverable due April 28.
